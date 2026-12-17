@@ -1,6 +1,6 @@
 # UPI Payment Link Platform — Production Reference Architecture
 
-A full-stack, security-hardened **UPI Payment Link Platform** for India built with **FastAPI**, **SQLAlchemy 2.0**, **PostgreSQL**, **Alembic**, **React + TypeScript + Vite + Tailwind CSS**, **Docker**, **Nginx**, **Prometheus**, and **Grafana**.
+A full-stack, security-hardened **UPI Payment Link Platform** for India built with **FastAPI**, **SQLAlchemy 2.0**, **MongoDB**, **Alembic**, **React + TypeScript + Vite + Tailwind CSS**, **Docker**, **Nginx**, **Prometheus**, and **Grafana**.
 
 > **Important Regulatory & Architectural Scope:**  
 > This application is a **merchant-side payment-link integration** using an authorized Payment Aggregator (**Razorpay Payment Links & Refunds REST API**). It does **not** connect directly to NPCI UPI switches and does **not** claim independent TPAP (Third-Party Application Provider) or Payment Aggregator authorization. Customers pay inside Razorpay's certified hosted checkout using **Google Pay, PhonePe, Paytm, BHIM**, or any supported UPI app. See [docs/REGULATORY_AND_SECURITY_CHECKLIST.md](docs/REGULATORY_AND_SECURITY_CHECKLIST.md) for KYC, compliance, and audit requirements before accepting live money.
