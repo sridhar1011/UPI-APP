@@ -164,7 +164,7 @@ cd S:\Proj\UPI\upi_payment_platform\backend
 
 ---
 
-## 5. Run Full Stack with Docker Compose (PostgreSQL + Nginx + Prometheus + Grafana)
+## 5. Run Full Stack with Docker Compose (MongoDB + Nginx + Prometheus + Grafana)
 
 1. Ensure `backend/.env` exists (copied from `backend/.env.example`) with a valid `SECRET_KEY` and Razorpay test credentials.
 2. From the repository root:
@@ -177,7 +177,7 @@ docker compose up --build
 Services available:
 - **Unified Web App (via Nginx):** `http://localhost`
 - **Backend API Direct:** `http://localhost:8000/docs`
-- **PostgreSQL 16:** `localhost:5432`
+- **MongoDB:** `http://localhost:5173
 - **Prometheus:** `http://localhost:9090`
 - **Grafana:** `http://localhost:3000` (default `admin` / `change_grafana_password`, change via env before production!)
 
