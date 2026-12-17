@@ -14,16 +14,12 @@ jobs:
     name: Backend Migrations & Pytest
     runs-on: ubuntu-latest
     services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: upipay_test
-          POSTGRES_USER: upipay
-          POSTGRES_PASSWORD: ci_test_password
+      mongo:
+        image: mongo:8
         ports:
-          - 5432:5432
+          - 27017:27017
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping: 1}).ok'"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -44,18 +40,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Verify Alembic migrations against PostgreSQL
-        working-directory: backend
-        env:
-          DATABASE_URL: postgresql+psycopg://upipay:ci_test_password@localhost:5432/upipay_test
-          SECRET_KEY: ci-verification-secret-key-at-least-32-chars
-        run: |
-          alembic upgrade head
-          alembic downgrade base
-          alembic upgrade head
-
       - name: Run unit and integration test suite
         working-directory: backend
+        env:
+          MONGODB_URI: mongodb://localhost:27017
+          MONGODB_DB_NAME: upipay_ci_test
+          SECRET_KEY: ci-verification-secret-key-at-least-32-chars
         run: |
           pytest --cov=app --cov-report=term-missing --cov-fail-under=80
 

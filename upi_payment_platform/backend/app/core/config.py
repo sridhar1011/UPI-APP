@@ -23,10 +23,11 @@ class Settings(BaseSettings):
     max_failed_login_attempts: int = 5
     account_lockout_minutes: int = 15
 
-    # Database
-    database_url: str = "sqlite:///./payments.db"
-    db_pool_size: int = 10
-    db_max_overflow: int = 20
+    # MongoDB
+    mongodb_uri: str = "mongodb://127.0.0.1:27017"
+    mongodb_db_name: str = "upipay"
+    mongodb_max_pool_size: int = 50
+    mongodb_min_pool_size: int = 5
 
     # Frontend & CORS
     frontend_url: str = "http://localhost:5173"
@@ -85,8 +86,8 @@ class Settings(BaseSettings):
                 raise ValueError("COOKIE_SECURE must be true in staging/production.")
             if "*" in self.cors_origins_list:
                 raise ValueError("Wildcard CORS origins are forbidden in staging/production.")
-            if self.database_url.startswith("sqlite"):
-                raise ValueError("SQLite is not permitted in staging/production; configure PostgreSQL.")
+            if not self.mongodb_uri.startswith(("mongodb://", "mongodb+srv://")):
+                raise ValueError("Staging/production requires a valid MongoDB connection URI.")
         return self
 
     @property

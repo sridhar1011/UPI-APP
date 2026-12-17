@@ -1,8 +1,7 @@
 from urllib.parse import parse_qs, urlparse
-from sqlalchemy import select
 
 from app.core.security import CSRF_COOKIE_NAME, REFRESH_COOKIE_NAME
-from app.models import AuditLog, RefreshToken, User
+from app.models import User
 from app.services.email_service import get_dev_outbox
 
 
@@ -84,9 +83,7 @@ def test_register_verify_login_refresh_rotation_reuse_detection_and_logout(clien
     family_revoked_resp = client.post("/api/v1/auth/refresh", headers={"X-CSRF-Token": new_csrf_cookie})
     assert family_revoked_resp.status_code == 401
 
-    reuse_audit = db_session.scalar(
-        select(AuditLog).where(AuditLog.action == "auth.refresh_token_reuse_detected")
-    )
+    reuse_audit = db_session.audit_logs.find_one({"action": "auth.refresh_token_reuse_detected"})
     assert reuse_audit is not None
 
 
@@ -126,7 +123,7 @@ def test_login_lockout_and_password_reset(client, db_session, customer_user: Use
     csrf = client.cookies.get(CSRF_COOKIE_NAME)
     logout_resp = client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": csrf})
     assert logout_resp.status_code == 200
-    active_tokens = db_session.query(RefreshToken).filter(
-        RefreshToken.user_id == customer_user.id, RefreshToken.is_revoked.is_(False)
-    ).count()
+    active_tokens = db_session.refresh_tokens.count_documents(
+        {"user_id": str(customer_user.id), "is_revoked": False}
+    )
     assert active_tokens == 0

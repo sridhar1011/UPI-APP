@@ -1,12 +1,14 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
+import re
 import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 import qrcode
-from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, joinedload
+from pymongo import DESCENDING
+from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
 from ...core.config import settings
 from ...core.database import get_db
 from ...core.metrics import PAYMENTS_CREATED, REFUNDS_INITIATED
@@ -16,6 +18,7 @@ from ...models import Payment, PaymentEvent, Refund, User
 from ...schemas import (
     PaymentCreateIn,
     PaymentDetailOut,
+    PaymentEventOut,
     PaymentHistoryOut,
     PaymentOut,
     RefundCreateIn,
@@ -35,26 +38,30 @@ router = APIRouter(prefix="/payments", tags=["Payments"])
 
 
 def _get_accessible_payment(
-    db: Session,
+    db: Database,
     payment_id: uuid.UUID,
     user: User,
-    *,
-    with_relations: bool = False,
 ) -> Payment:
-    query = select(Payment).where(Payment.id == payment_id)
-    if with_relations:
-        query = query.options(joinedload(Payment.events), joinedload(Payment.refunds))
-    payment = db.scalar(query)
-    if not payment or (payment.user_id != user.id and user.role.name not in {"admin", "support"}):
+    doc = db.payments.find_one({"_id": str(payment_id)})
+    payment = Payment.from_mongo(doc) if doc else None
+    if not payment or (payment.user_id != user.id and (user.role_name or "") not in {"admin", "support"}):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment not found")
     return payment
+
+
+def _build_payment_detail(db: Database, payment: Payment) -> PaymentDetailOut:
+    event_docs = list(db.payment_events.find({"payment_id": str(payment.id)}).sort("received_at", DESCENDING))
+    refund_docs = list(db.refunds.find({"payment_id": str(payment.id)}).sort("created_at", DESCENDING))
+    events = [PaymentEventOut.model_validate(PaymentEvent.from_mongo(d)) for d in event_docs]
+    refunds = [RefundOut.model_validate(Refund.from_mongo(d)) for d in refund_docs]
+    return PaymentDetailOut(**payment.model_dump(), events=events, refunds=refunds)
 
 
 def _to_paise(amount_rupees: Decimal) -> int:
     return int((amount_rupees * Decimal("100")).to_integral_value())
 
 
-def _apply_provider_link_state(db: Session, payment: Payment, link_data: dict, source: str) -> bool:
+def _apply_provider_link_state(db: Database, payment: Payment, link_data: dict, source: str) -> bool:
     """Reconcile payment state strictly from authenticated Razorpay API data."""
     provider_status = str(link_data.get("status", payment.status)).lower()
     changed = False
@@ -66,8 +73,10 @@ def _apply_provider_link_state(db: Session, payment: Payment, link_data: dict, s
         else:
             new_status = provider_status
 
+    updates: dict = {}
     if new_status != payment.status:
         payment.status = new_status
+        updates["status"] = new_status
         changed = True
 
     payments_list = link_data.get("payments") or []
@@ -75,33 +84,37 @@ def _apply_provider_link_state(db: Session, payment: Payment, link_data: dict, s
         pid = item.get("payment_id") or item.get("id")
         if pid and not payment.provider_payment_id:
             payment.provider_payment_id = str(pid)
+            updates["provider_payment_id"] = payment.provider_payment_id
             changed = True
         if str(item.get("status", "")).lower() == "captured" and not payment.paid_at:
             created_epoch = item.get("created_at")
             payment.paid_at = (
                 datetime.fromtimestamp(int(created_epoch), tz=timezone.utc) if created_epoch else now_utc()
             )
+            updates["paid_at"] = payment.paid_at
             changed = True
 
     if new_status == "paid" and not payment.paid_at:
         payment.paid_at = now_utc()
+        updates["paid_at"] = payment.paid_at
         changed = True
 
     if changed:
-        sync_event_id = f"sync:{payment.id}:{new_status}:{int(now_utc().timestamp() * 1000)}"
-        db.add(
-            PaymentEvent(
-                provider_event_id=sync_event_id,
-                payment_id=payment.id,
-                event_type=f"payment_link.{new_status}",
-                source=source,
-                payload_summary={
-                    "provider_link_id": payment.provider_link_id,
-                    "status": new_status,
-                    "provider_payment_id": payment.provider_payment_id,
-                },
-            )
+        updates["updated_at"] = now_utc()
+        payment.updated_at = updates["updated_at"]
+        db.payments.update_one({"_id": str(payment.id)}, {"$set": updates})
+        sync_event = PaymentEvent(
+            provider_event_id=f"sync:{payment.id}:{new_status}:{int(now_utc().timestamp() * 1000)}",
+            payment_id=payment.id,
+            event_type=f"payment_link.{new_status}",
+            source=source,
+            payload_summary={
+                "provider_link_id": payment.provider_link_id,
+                "status": new_status,
+                "provider_payment_id": payment.provider_payment_id,
+            },
         )
+        db.payment_events.insert_one(sync_event.to_mongo())
     return changed
 
 
@@ -111,7 +124,7 @@ def create_payment_link(
     request: Request,
     data: PaymentCreateIn,
     idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user: User = Depends(get_current_user),
     provider: RazorpayClient = Depends(get_razorpay_client),
 ) -> Payment:
@@ -123,9 +136,8 @@ def create_payment_link(
         )
 
     amount_paise = _to_paise(data.amount_rupees)
-    existing = db.scalar(
-        select(Payment).where(Payment.user_id == user.id, Payment.idempotency_key == idempotency_key)
-    )
+    existing_doc = db.payments.find_one({"user_id": str(user.id), "idempotency_key": idempotency_key})
+    existing = Payment.from_mongo(existing_doc) if existing_doc else None
     if existing is not None:
         if existing.amount_paise != amount_paise or existing.description != data.description:
             raise HTTPException(
@@ -141,6 +153,7 @@ def create_payment_link(
     )
 
     if existing is None:
+        current_time = now_utc()
         payment = Payment(
             user_id=user.id,
             idempotency_key=idempotency_key,
@@ -155,15 +168,34 @@ def create_payment_link(
             provider_reference=uuid.uuid4().hex[:32],
             status="created",
             expires_at=expires_at,
+            created_at=current_time,
+            updated_at=current_time,
         )
-        db.add(payment)
-        db.commit()
-        db.refresh(payment)
+        try:
+            db.payments.insert_one(payment.to_mongo())
+        except DuplicateKeyError as exc:
+            concurrent_doc = db.payments.find_one({"user_id": str(user.id), "idempotency_key": idempotency_key})
+            if concurrent_doc:
+                concurrent = Payment.from_mongo(concurrent_doc)
+                if concurrent.amount_paise != amount_paise or concurrent.description != data.description:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Idempotency-Key was already used for a different payment payload.",
+                    ) from exc
+                if concurrent.status != "creation_failed":
+                    return concurrent
+                payment = concurrent
+            else:
+                raise
     else:
         payment = existing
         payment.status = "created"
         payment.failure_reason = None
-        db.commit()
+        payment.updated_at = now_utc()
+        db.payments.update_one(
+            {"_id": str(payment.id)},
+            {"$set": {"status": "created", "failure_reason": None, "updated_at": payment.updated_at}},
+        )
 
     try:
         link_data = provider.create_payment_link(
@@ -193,7 +225,21 @@ def create_payment_link(
                 payment.provider_qr_id = qr_data.get("id")
                 payment.qr_image_url = qr_data.get("image_url")
 
-        db.add(
+        payment.updated_at = now_utc()
+        db.payments.update_one(
+            {"_id": str(payment.id)},
+            {
+                "$set": {
+                    "provider_link_id": payment.provider_link_id,
+                    "payment_url": payment.payment_url,
+                    "status": payment.status,
+                    "provider_qr_id": payment.provider_qr_id,
+                    "qr_image_url": payment.qr_image_url,
+                    "updated_at": payment.updated_at,
+                }
+            },
+        )
+        db.payment_events.insert_one(
             PaymentEvent(
                 provider_event_id=f"create:{payment.id}:{payment.provider_link_id}",
                 payment_id=payment.id,
@@ -204,7 +250,7 @@ def create_payment_link(
                     "upi_only": payment.upi_only,
                     "has_provider_qr": bool(payment.provider_qr_id),
                 },
-            )
+            ).to_mongo()
         )
         record_audit_log(
             db,
@@ -215,20 +261,32 @@ def create_payment_link(
             request=request,
             details={"amount_paise": payment.amount_paise, "upi_only": payment.upi_only},
         )
-        db.commit()
-        db.refresh(payment)
         PAYMENTS_CREATED.labels(status="created", upi_only=str(payment.upi_only).lower()).inc()
         return payment
     except RazorpayConfigurationError as exc:
-        payment.status = "creation_failed"
-        payment.failure_reason = "Provider credentials not configured"
-        db.commit()
+        db.payments.update_one(
+            {"_id": str(payment.id)},
+            {
+                "$set": {
+                    "status": "creation_failed",
+                    "failure_reason": "Provider credentials not configured",
+                    "updated_at": now_utc(),
+                }
+            },
+        )
         PAYMENTS_CREATED.labels(status="config_error", upi_only=str(payment.upi_only).lower()).inc()
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except RazorpayProviderError as exc:
-        payment.status = "creation_failed"
-        payment.failure_reason = str(exc)[:250]
-        db.commit()
+        db.payments.update_one(
+            {"_id": str(payment.id)},
+            {
+                "$set": {
+                    "status": "creation_failed",
+                    "failure_reason": str(exc)[:250],
+                    "updated_at": now_utc(),
+                }
+            },
+        )
         PAYMENTS_CREATED.labels(status="provider_error", upi_only=str(payment.upi_only).lower()).inc()
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
@@ -240,40 +298,43 @@ def payment_history(
     q: str | None = Query(default=None, max_length=100),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> PaymentHistoryOut:
-    filters = [Payment.user_id == user.id]
+    query: dict = {"user_id": str(user.id)}
     if status_filter:
-        filters.append(Payment.status == status_filter.strip().lower())
+        query["status"] = status_filter.strip().lower()
     if q and q.strip():
-        term = f"%{q.strip()}%"
-        filters.append(
-            or_(
-                Payment.description.ilike(term),
-                Payment.provider_reference.ilike(term),
-                Payment.provider_link_id.ilike(term),
-            )
-        )
+        regex = {"$regex": re.escape(q.strip()), "$options": "i"}
+        query["$or"] = [
+            {"description": regex},
+            {"provider_reference": regex},
+            {"provider_link_id": regex},
+        ]
 
-    total = db.scalar(select(func.count(Payment.id)).where(*filters)) or 0
-    rows = db.scalars(
-        select(Payment)
-        .where(*filters)
-        .order_by(Payment.created_at.desc())
-        .offset((page - 1) * page_size)
+    total = db.payments.count_documents(query)
+    docs = list(
+        db.payments.find(query)
+        .sort("created_at", DESCENDING)
+        .skip((page - 1) * page_size)
         .limit(page_size)
-    ).all()
-    return PaymentHistoryOut(items=list(rows), total=total, page=page, page_size=page_size)
+    )
+    return PaymentHistoryOut(
+        items=[PaymentOut.model_validate(Payment.from_mongo(d)) for d in docs],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.get("/{payment_id}", response_model=PaymentDetailOut)
 def get_payment(
     payment_id: uuid.UUID,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user: User = Depends(get_current_user),
-) -> Payment:
-    return _get_accessible_payment(db, payment_id, user, with_relations=True)
+) -> PaymentDetailOut:
+    payment = _get_accessible_payment(db, payment_id, user)
+    return _build_payment_detail(db, payment)
 
 
 @router.post("/{payment_id}/sync", response_model=PaymentDetailOut)
@@ -281,14 +342,14 @@ def get_payment(
 def sync_payment_status(
     request: Request,
     payment_id: uuid.UUID,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user: User = Depends(get_current_user),
     provider: RazorpayClient = Depends(get_razorpay_client),
-) -> Payment:
+) -> PaymentDetailOut:
     """Reconcile payment status directly with Razorpay server-side API (never trusts frontend query params)."""
-    payment = _get_accessible_payment(db, payment_id, user, with_relations=True)
+    payment = _get_accessible_payment(db, payment_id, user)
     if not payment.provider_link_id:
-        return payment
+        return _build_payment_detail(db, payment)
 
     try:
         link_data = provider.fetch_payment_link(payment.provider_link_id)
@@ -308,14 +369,13 @@ def sync_payment_status(
             request=request,
             details={"status": payment.status},
         )
-        db.commit()
-    return _get_accessible_payment(db, payment_id, user, with_relations=True)
+    return _build_payment_detail(db, _get_accessible_payment(db, payment_id, user))
 
 
 @router.get("/{payment_id}/qr")
 def payment_qr_png(
     payment_id: uuid.UUID,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> StreamingResponse:
     payment = _get_accessible_payment(db, payment_id, user)
@@ -340,7 +400,7 @@ def payment_qr_png(
 def download_payment_receipt(
     request: Request,
     payment_id: uuid.UUID,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Response:
     payment = _get_accessible_payment(db, payment_id, user)
@@ -350,7 +410,8 @@ def download_payment_receipt(
             detail="Receipt is available only for verified paid or refunded payments.",
         )
 
-    owner = db.get(User, payment.user_id) or user
+    owner_doc = db.users.find_one({"_id": str(payment.user_id)})
+    owner = User.from_mongo(owner_doc) if owner_doc else user
     pdf_bytes = generate_payment_receipt_pdf(payment, owner)
     record_audit_log(
         db,
@@ -360,7 +421,6 @@ def download_payment_receipt(
         resource_id=payment.id,
         request=request,
     )
-    db.commit()
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
@@ -378,13 +438,14 @@ def refund_payment(
     payment_id: uuid.UUID,
     data: RefundCreateIn,
     idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     admin: User = Depends(require_admin),
     provider: RazorpayClient = Depends(get_razorpay_client),
 ) -> Refund:
-    payment = db.get(Payment, payment_id)
-    if not payment:
+    payment_doc = db.payments.find_one({"_id": str(payment_id)})
+    if not payment_doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment not found")
+    payment = Payment.from_mongo(payment_doc)
 
     if payment.status not in {"paid", "partially_refunded"}:
         raise HTTPException(
@@ -393,8 +454,9 @@ def refund_payment(
         )
 
     idempotency_key = (idempotency_key_header or data.idempotency_key or str(uuid.uuid4())).strip()
-    existing_refund = db.scalar(select(Refund).where(Refund.idempotency_key == idempotency_key))
-    if existing_refund is not None:
+    existing_refund_doc = db.refunds.find_one({"idempotency_key": idempotency_key})
+    if existing_refund_doc is not None:
+        existing_refund = Refund.from_mongo(existing_refund_doc)
         if existing_refund.payment_id != payment.id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -406,7 +468,6 @@ def refund_payment(
         try:
             link_data = provider.fetch_payment_link(payment.provider_link_id)
             _apply_provider_link_state(db, payment, link_data, source="reconciliation")
-            db.flush()
         except (RazorpayConfigurationError, RazorpayProviderError):
             pass
 
@@ -427,6 +488,7 @@ def refund_payment(
             detail=f"Refund amount exceeds remaining refundable balance (INR {remaining_paise / 100:.2f}).",
         )
 
+    current_time = now_utc()
     refund = Refund(
         payment_id=payment.id,
         initiated_by_user_id=admin.id,
@@ -434,9 +496,10 @@ def refund_payment(
         amount_paise=refund_paise,
         reason=data.reason,
         status="pending",
+        created_at=current_time,
+        updated_at=current_time,
     )
-    db.add(refund)
-    db.flush()
+    db.refunds.insert_one(refund.to_mongo())
 
     try:
         provider_resp = provider.create_refund(
@@ -447,10 +510,29 @@ def refund_payment(
         )
         refund.provider_refund_id = provider_resp.get("id")
         refund.status = str(provider_resp.get("status", "processed")).lower()
-        payment.refunded_paise += refund_paise
-        payment.status = "refunded" if payment.refunded_paise >= payment.amount_paise else "partially_refunded"
+        refund.updated_at = now_utc()
+        db.refunds.update_one(
+            {"_id": str(refund.id)},
+            {
+                "$set": {
+                    "provider_refund_id": refund.provider_refund_id,
+                    "status": refund.status,
+                    "updated_at": refund.updated_at,
+                }
+            },
+        )
 
-        db.add(
+        new_refunded = payment.refunded_paise + refund_paise
+        next_payment_status = "refunded" if new_refunded >= payment.amount_paise else "partially_refunded"
+        db.payments.update_one(
+            {"_id": str(payment.id)},
+            {
+                "$inc": {"refunded_paise": refund_paise},
+                "$set": {"status": next_payment_status, "updated_at": now_utc()},
+            },
+        )
+
+        db.payment_events.insert_one(
             PaymentEvent(
                 provider_event_id=f"refund:{refund.id}:{refund.provider_refund_id or 'local'}",
                 payment_id=payment.id,
@@ -461,7 +543,7 @@ def refund_payment(
                     "amount_paise": refund_paise,
                     "status": refund.status,
                 },
-            )
+            ).to_mongo()
         )
         record_audit_log(
             db,
@@ -477,17 +559,17 @@ def refund_payment(
                 "provider_refund_id": refund.provider_refund_id,
             },
         )
-        db.commit()
-        db.refresh(refund)
         REFUNDS_INITIATED.labels(status=refund.status).inc()
         return refund
     except RazorpayConfigurationError as exc:
-        db.rollback()
+        db.refunds.delete_one({"_id": str(refund.id)})
         REFUNDS_INITIATED.labels(status="config_error").inc()
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except RazorpayProviderError as exc:
-        refund.status = "failed"
-        refund.failure_reason = str(exc)[:250]
+        db.refunds.update_one(
+            {"_id": str(refund.id)},
+            {"$set": {"status": "failed", "failure_reason": str(exc)[:250], "updated_at": now_utc()}},
+        )
         record_audit_log(
             db,
             actor_user_id=admin.id,
@@ -497,6 +579,5 @@ def refund_payment(
             request=request,
             details={"payment_id": str(payment.id), "error": str(exc)[:200]},
         )
-        db.commit()
         REFUNDS_INITIATED.labels(status="failed").inc()
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc

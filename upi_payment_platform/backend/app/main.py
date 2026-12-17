@@ -1,14 +1,14 @@
 from contextlib import asynccontextmanager
 import uuid
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pymongo.database import Database
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from sqlalchemy import text
 from .api.v1.router import api_v1_router
 from .core.config import settings
-from .core.database import Base, SessionLocal, engine
+from .core.database import ensure_indexes_and_validators, get_database, get_db
 from .core.logging_config import configure_logging, request_id_ctx
 from .core.metrics import setup_metrics
 from .core.rate_limit import limiter
@@ -19,12 +19,10 @@ configure_logging(settings.log_level)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Tests create ephemeral tables in conftest; local/prod databases use `alembic upgrade head`.
-    if settings.database_url.startswith("sqlite") and settings.environment == "test":
-        Base.metadata.create_all(bind=engine)
-    with SessionLocal() as db:
-        ensure_default_roles(db)
-        ensure_bootstrap_admin(db)
+    db = get_database()
+    ensure_indexes_and_validators(db)
+    ensure_default_roles(db)
+    ensure_bootstrap_admin(db)
     yield
 
 
@@ -77,10 +75,9 @@ def create_app() -> FastAPI:
         return {"status": "ok", "environment": settings.environment}
 
     @app.get("/ready", tags=["Health"])
-    def ready() -> JSONResponse:
+    def ready(db: Database = Depends(get_db)) -> JSONResponse:
         try:
-            with SessionLocal() as db:
-                db.execute(text("SELECT 1"))
+            db.command("ping")
             return JSONResponse({"status": "ready"}, status_code=200)
         except Exception:
             return JSONResponse({"status": "unavailable"}, status_code=503)

@@ -1,24 +1,27 @@
 from datetime import datetime, timedelta
+import re
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.orm import Session, joinedload
+from pymongo import DESCENDING
+from pymongo.database import Database
 from ...core.database import get_db
 from ...core.security import now_utc
-from ...models import AuditLog, Payment, RefreshToken, Role, User
+from ...models import AuditLog, Payment, Refund, Role, User
 from ...schemas import (
     AdminPaymentsListOut,
     AdminRefundsListOut,
     AdminUserOut,
     AdminUsersListOut,
     AdminUserUpdateIn,
+    AuditLogOut,
     AuditLogsListOut,
     DailyVolumePoint,
     DashboardStatsOut,
+    PaymentOut,
+    RefundOut,
 )
-from ...models import Refund
 from ...services.audit import record_audit_log
-from ..deps import require_admin, require_support_or_admin
+from ..deps import hydrate_user, hydrate_users, require_admin, require_support_or_admin
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
@@ -30,7 +33,7 @@ def _to_admin_user_out(user: User) -> AdminUserOut:
         full_name=user.full_name,
         phone=user.phone,
         business_name=user.business_name,
-        role=user.role.name,
+        role=user.role_name or "customer",
         is_active=user.is_active,
         is_email_verified=user.is_email_verified,
         failed_login_attempts=user.failed_login_attempts,
@@ -40,55 +43,44 @@ def _to_admin_user_out(user: User) -> AdminUserOut:
     )
 
 
+def _sum_field(db: Database, collection_name: str, field: str, match: dict | None = None) -> int:
+    pipeline: list[dict] = []
+    if match:
+        pipeline.append({"$match": match})
+    pipeline.append({"$group": {"_id": None, "total": {"$sum": f"${field}"}}})
+    res = list(db[collection_name].aggregate(pipeline))
+    return int(res[0]["total"]) if res else 0
+
+
 @router.get("/dashboard", response_model=DashboardStatsOut)
 def admin_dashboard(
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     _staff: User = Depends(require_support_or_admin),
 ) -> DashboardStatsOut:
-    total_users = db.scalar(select(func.count(User.id))) or 0
-    active_users = db.scalar(select(func.count(User.id)).where(User.is_active.is_(True))) or 0
-    verified_users = db.scalar(select(func.count(User.id)).where(User.is_email_verified.is_(True))) or 0
+    total_users = db.users.count_documents({})
+    active_users = db.users.count_documents({"is_active": True})
+    verified_users = db.users.count_documents({"is_email_verified": True})
 
-    total_payments = db.scalar(select(func.count(Payment.id))) or 0
-    paid_payments = (
-        db.scalar(
-            select(func.count(Payment.id)).where(Payment.status.in_(["paid", "partially_refunded", "refunded"]))
-        )
-        or 0
-    )
-    pending_payments = (
-        db.scalar(select(func.count(Payment.id)).where(Payment.status.in_(["created", "pending", "partially_paid"])))
-        or 0
-    )
-    failed_payments = (
-        db.scalar(select(func.count(Payment.id)).where(Payment.status.in_(["failed", "creation_failed"]))) or 0
-    )
-    expired_payments = (
-        db.scalar(select(func.count(Payment.id)).where(Payment.status.in_(["expired", "cancelled"]))) or 0
-    )
-    refunded_payments = (
-        db.scalar(select(func.count(Payment.id)).where(Payment.status.in_(["refunded", "partially_refunded"]))) or 0
-    )
+    paid_statuses = ["paid", "partially_refunded", "refunded"]
+    total_payments = db.payments.count_documents({})
+    paid_payments = db.payments.count_documents({"status": {"$in": paid_statuses}})
+    pending_payments = db.payments.count_documents({"status": {"$in": ["created", "pending", "partially_paid"]}})
+    failed_payments = db.payments.count_documents({"status": {"$in": ["failed", "creation_failed"]}})
+    expired_payments = db.payments.count_documents({"status": {"$in": ["expired", "cancelled"]}})
+    refunded_payments = db.payments.count_documents({"status": {"$in": ["refunded", "partially_refunded"]}})
 
-    gross_collected_paise = (
-        db.scalar(
-            select(func.coalesce(func.sum(Payment.amount_paise), 0)).where(
-                Payment.status.in_(["paid", "partially_refunded", "refunded"])
-            )
-        )
-        or 0
-    )
-    total_refunded_paise = db.scalar(select(func.coalesce(func.sum(Payment.refunded_paise), 0))) or 0
-    net_collected_paise = max(0, int(gross_collected_paise) - int(total_refunded_paise))
+    gross_collected_paise = _sum_field(db, "payments", "amount_paise", {"status": {"$in": paid_statuses}})
+    total_refunded_paise = _sum_field(db, "payments", "refunded_paise")
+    net_collected_paise = max(0, gross_collected_paise - total_refunded_paise)
 
-    # Build 14-day daily volume series in Python cleanly across both PostgreSQL and SQLite.
     start_day = (now_utc() - timedelta(days=13)).replace(hour=0, minute=0, second=0, microsecond=0)
-    recent_window_payments = db.scalars(select(Payment).where(Payment.created_at >= start_day)).all()
+    recent_window_docs = list(db.payments.find({"created_at": {"$gte": start_day}}))
     buckets: dict[str, dict[str, int]] = {}
     for offset in range(14):
         day_str = (start_day + timedelta(days=offset)).strftime("%Y-%m-%d")
         buckets[day_str] = {"total_count": 0, "paid_count": 0, "paid_amount_paise": 0}
-    for p in recent_window_payments:
+    for doc in recent_window_docs:
+        p = Payment.from_mongo(doc)
         day_str = p.created_at.strftime("%Y-%m-%d")
         if day_str in buckets:
             buckets[day_str]["total_count"] += 1
@@ -97,7 +89,7 @@ def admin_dashboard(
                 buckets[day_str]["paid_amount_paise"] += p.amount_paise
 
     daily_volume = [DailyVolumePoint(date=day, **stats) for day, stats in buckets.items()]
-    recent_payments = db.scalars(select(Payment).order_by(Payment.created_at.desc()).limit(10)).all()
+    recent_docs = list(db.payments.find().sort("created_at", DESCENDING).limit(10))
 
     return DashboardStatsOut(
         total_users=total_users,
@@ -109,11 +101,11 @@ def admin_dashboard(
         failed_payments=failed_payments,
         expired_payments=expired_payments,
         refunded_payments=refunded_payments,
-        gross_collected_paise=int(gross_collected_paise),
-        total_refunded_paise=int(total_refunded_paise),
-        net_collected_paise=int(net_collected_paise),
+        gross_collected_paise=gross_collected_paise,
+        total_refunded_paise=total_refunded_paise,
+        net_collected_paise=net_collected_paise,
         daily_volume=daily_volume,
-        recent_payments=list(recent_payments),
+        recent_payments=[PaymentOut.model_validate(Payment.from_mongo(d)) for d in recent_docs],
     )
 
 
@@ -124,28 +116,31 @@ def list_users(
     is_active: bool | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     _staff: User = Depends(require_support_or_admin),
 ) -> AdminUsersListOut:
-    stmt = select(User).join(Role).options(joinedload(User.role))
-    count_stmt = select(func.count(User.id)).join(Role)
-    filters = []
+    query: dict = {}
     if q and q.strip():
-        term = f"%{q.strip()}%"
-        filters.append(or_(User.email.ilike(term), User.full_name.ilike(term), User.business_name.ilike(term)))
+        regex = {"$regex": re.escape(q.strip()), "$options": "i"}
+        query["$or"] = [{"email": regex}, {"full_name": regex}, {"business_name": regex}]
     if role and role.strip():
-        filters.append(Role.name == role.strip().lower())
+        role_doc = db.roles.find_one({"name": role.strip().lower()})
+        if not role_doc:
+            return AdminUsersListOut(items=[], total=0, page=page, page_size=page_size)
+        query["role_id"] = str(role_doc["_id"])
     if is_active is not None:
-        filters.append(User.is_active.is_(is_active))
+        query["is_active"] = is_active
 
-    if filters:
-        stmt = stmt.where(*filters)
-        count_stmt = count_stmt.where(*filters)
-
-    total = db.scalar(count_stmt) or 0
-    rows = db.scalars(stmt.order_by(User.created_at.desc()).offset((page - 1) * page_size).limit(page_size)).all()
+    total = db.users.count_documents(query)
+    docs = list(
+        db.users.find(query)
+        .sort("created_at", DESCENDING)
+        .skip((page - 1) * page_size)
+        .limit(page_size)
+    )
+    users = hydrate_users(db, docs)
     return AdminUsersListOut(
-        items=[_to_admin_user_out(u) for u in rows],
+        items=[_to_admin_user_out(u) for u in users],
         total=total,
         page=page,
         page_size=page_size,
@@ -157,10 +152,10 @@ def update_user(
     request: Request,
     user_id: uuid.UUID,
     data: AdminUserUpdateIn,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     admin: User = Depends(require_admin),
 ) -> AdminUserOut:
-    target = db.query(User).options(joinedload(User.role)).filter(User.id == user_id).first()
+    target = hydrate_user(db, db.users.find_one({"_id": str(user_id)}))
     if not target:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
@@ -171,24 +166,35 @@ def update_user(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot demote your own admin role")
 
     changes: dict = {}
-    if data.role is not None and data.role != target.role.name:
-        new_role = db.scalar(select(Role).where(Role.name == data.role))
-        if not new_role:
+    updates: dict = {}
+    if data.role is not None and data.role != target.role_name:
+        new_role_doc = db.roles.find_one({"name": data.role})
+        if not new_role_doc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Requested role does not exist")
-        changes["role"] = f"{target.role.name}->{new_role.name}"
+        new_role = Role.from_mongo(new_role_doc)
+        changes["role"] = f"{target.role_name}->{new_role.name}"
+        updates["role_id"] = str(new_role.id)
         target.role_id = new_role.id
-        target.role = new_role
+        target.role_name = new_role.name
 
     if data.is_active is not None and data.is_active != target.is_active:
         changes["is_active"] = data.is_active
+        updates["is_active"] = data.is_active
         target.is_active = data.is_active
         if not data.is_active:
-            db.execute(update(RefreshToken).where(RefreshToken.user_id == target.id).values(is_revoked=True))
+            db.refresh_tokens.update_many({"user_id": str(target.id)}, {"$set": {"is_revoked": True}})
 
     if data.unlock_account:
+        updates["failed_login_attempts"] = 0
+        updates["locked_until"] = None
         target.failed_login_attempts = 0
         target.locked_until = None
         changes["unlocked"] = True
+
+    if updates:
+        updates["updated_at"] = now_utc()
+        target.updated_at = updates["updated_at"]
+        db.users.update_one({"_id": str(target.id)}, {"$set": updates})
 
     record_audit_log(
         db,
@@ -199,8 +205,6 @@ def update_user(
         request=request,
         details=changes,
     )
-    db.commit()
-    db.refresh(target)
     return _to_admin_user_out(target)
 
 
@@ -212,55 +216,70 @@ def admin_search_payments(
     date_to: datetime | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     _staff: User = Depends(require_support_or_admin),
 ) -> AdminPaymentsListOut:
-    filters = []
+    query: dict = {}
     if status_filter and status_filter.strip():
-        filters.append(Payment.status == status_filter.strip().lower())
-    if date_from is not None:
-        filters.append(Payment.created_at >= date_from)
-    if date_to is not None:
-        filters.append(Payment.created_at <= date_to)
+        query["status"] = status_filter.strip().lower()
+    if date_from is not None or date_to is not None:
+        created_range: dict = {}
+        if date_from is not None:
+            created_range["$gte"] = date_from
+        if date_to is not None:
+            created_range["$lte"] = date_to
+        query["created_at"] = created_range
     if q and q.strip():
         raw_q = q.strip()
-        term = f"%{raw_q}%"
-        search_clauses = [
-            Payment.description.ilike(term),
-            Payment.provider_reference.ilike(term),
-            Payment.provider_link_id.ilike(term),
-            Payment.provider_payment_id.ilike(term),
-            Payment.customer_email.ilike(term),
+        regex = {"$regex": re.escape(raw_q), "$options": "i"}
+        search_clauses: list[dict] = [
+            {"description": regex},
+            {"provider_reference": regex},
+            {"provider_link_id": regex},
+            {"provider_payment_id": regex},
+            {"customer_email": regex},
         ]
         try:
-            search_clauses.append(Payment.id == uuid.UUID(raw_q))
+            search_clauses.append({"_id": str(uuid.UUID(raw_q))})
         except ValueError:
             pass
-        filters.append(or_(*search_clauses))
+        query["$or"] = search_clauses
 
-    total = db.scalar(select(func.count(Payment.id)).where(*filters)) or 0
-    rows = db.scalars(
-        select(Payment)
-        .where(*filters)
-        .order_by(Payment.created_at.desc())
-        .offset((page - 1) * page_size)
+    total = db.payments.count_documents(query)
+    docs = list(
+        db.payments.find(query)
+        .sort("created_at", DESCENDING)
+        .skip((page - 1) * page_size)
         .limit(page_size)
-    ).all()
-    return AdminPaymentsListOut(items=list(rows), total=total, page=page, page_size=page_size)
+    )
+    return AdminPaymentsListOut(
+        items=[PaymentOut.model_validate(Payment.from_mongo(d)) for d in docs],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.get("/refunds", response_model=AdminRefundsListOut)
 def admin_list_refunds(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     _staff: User = Depends(require_support_or_admin),
 ) -> AdminRefundsListOut:
-    total = db.scalar(select(func.count(Refund.id))) or 0
-    rows = db.scalars(
-        select(Refund).order_by(Refund.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
-    ).all()
-    return AdminRefundsListOut(items=list(rows), total=total, page=page, page_size=page_size)
+    total = db.refunds.count_documents({})
+    docs = list(
+        db.refunds.find()
+        .sort("created_at", DESCENDING)
+        .skip((page - 1) * page_size)
+        .limit(page_size)
+    )
+    return AdminRefundsListOut(
+        items=[RefundOut.model_validate(Refund.from_mongo(d)) for d in docs],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.get("/audit-logs", response_model=AuditLogsListOut)
@@ -270,23 +289,27 @@ def admin_audit_logs(
     actor_user_id: uuid.UUID | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=30, ge=1, le=100),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     _staff: User = Depends(require_support_or_admin),
 ) -> AuditLogsListOut:
-    filters = []
+    query: dict = {}
     if action and action.strip():
-        filters.append(AuditLog.action.ilike(f"%{action.strip()}%"))
+        query["action"] = {"$regex": re.escape(action.strip()), "$options": "i"}
     if resource_type and resource_type.strip():
-        filters.append(AuditLog.resource_type == resource_type.strip())
+        query["resource_type"] = resource_type.strip()
     if actor_user_id is not None:
-        filters.append(AuditLog.actor_user_id == actor_user_id)
+        query["actor_user_id"] = str(actor_user_id)
 
-    total = db.scalar(select(func.count(AuditLog.id)).where(*filters)) or 0
-    rows = db.scalars(
-        select(AuditLog)
-        .where(*filters)
-        .order_by(AuditLog.created_at.desc())
-        .offset((page - 1) * page_size)
+    total = db.audit_logs.count_documents(query)
+    docs = list(
+        db.audit_logs.find(query)
+        .sort("created_at", DESCENDING)
+        .skip((page - 1) * page_size)
         .limit(page_size)
-    ).all()
-    return AuditLogsListOut(items=list(rows), total=total, page=page, page_size=page_size)
+    )
+    return AuditLogsListOut(
+        items=[AuditLogOut.model_validate(AuditLog.from_mongo(d)) for d in docs],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )

@@ -4,19 +4,19 @@ import json
 import os
 import uuid
 from collections.abc import Generator
-from datetime import datetime, timezone
+from datetime import datetime
 
 os.environ["ENVIRONMENT"] = "test"
 os.environ["SECRET_KEY"] = "test-secret-key-at-least-32-bytes-long-for-jwt"
 os.environ["RAZORPAY_WEBHOOK_SECRET"] = "whsec_test_secret_12345"
 os.environ["RATE_LIMIT_ENABLED"] = "false"
+os.environ["MONGODB_DB_NAME"] = "upipay_test_lifespan"
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import Session, sessionmaker
+from pymongo.database import Database
 
-from app.core.database import Base, get_db
+from app.core.database import build_mongo_client, ensure_indexes_and_validators, get_db
 from app.core.security import create_access_token, hash_password
 from app.main import create_app
 from app.models import User
@@ -114,29 +114,26 @@ class FakeRazorpayClient(RazorpayClient):
         return record
 
 
+@pytest.fixture(scope="session", autouse=True)
+def cleanup_lifespan_test_db() -> Generator[None, None, None]:
+    yield
+    client = build_mongo_client()
+    client.drop_database(os.environ["MONGODB_DB_NAME"])
+    client.close()
+
+
 @pytest.fixture()
-def db_session(tmp_path) -> Generator[Session, None, None]:
-    db_file = tmp_path / "test.db"
-    engine = create_engine(
-        f"sqlite:///{db_file}",
-        connect_args={"check_same_thread": False},
-    )
-
-    @event.listens_for(engine, "connect")
-    def _fk_on(dbapi_conn, _rec):
-        cur = dbapi_conn.cursor()
-        cur.execute("PRAGMA foreign_keys=ON")
-        cur.close()
-
-    Base.metadata.create_all(bind=engine)
-    TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
-    session = TestingSession()
-    ensure_default_roles(session)
+def db_session() -> Generator[Database, None, None]:
+    client = build_mongo_client()
+    test_db_name = f"upipay_test_{uuid.uuid4().hex[:10]}"
+    db = client[test_db_name]
+    ensure_indexes_and_validators(db)
+    ensure_default_roles(db)
     try:
-        yield session
+        yield db
     finally:
-        session.close()
-        engine.dispose()
+        client.drop_database(test_db_name)
+        client.close()
 
 
 @pytest.fixture()
@@ -145,11 +142,11 @@ def fake_razorpay() -> FakeRazorpayClient:
 
 
 @pytest.fixture()
-def client(db_session: Session, fake_razorpay: FakeRazorpayClient) -> Generator[TestClient, None, None]:
+def client(db_session: Database, fake_razorpay: FakeRazorpayClient) -> Generator[TestClient, None, None]:
     clear_dev_outbox()
     app = create_app()
 
-    def override_get_db() -> Generator[Session, None, None]:
+    def override_get_db() -> Generator[Database, None, None]:
         yield db_session
 
     app.dependency_overrides[get_db] = override_get_db
@@ -163,10 +160,11 @@ def client(db_session: Session, fake_razorpay: FakeRazorpayClient) -> Generator[
 
 
 @pytest.fixture()
-def customer_user(db_session: Session) -> User:
+def customer_user(db_session: Database) -> User:
     roles = ensure_default_roles(db_session)
     user = User(
         role_id=roles["customer"].id,
+        role_name="customer",
         email="customer@example.com",
         full_name="Aarav Sharma",
         phone="+919876543210",
@@ -175,69 +173,60 @@ def customer_user(db_session: Session) -> User:
         is_active=True,
         is_email_verified=True,
     )
-    db_session.add(user)
-    db_session.commit()
-    db_session.refresh(user)
-    user.role = roles["customer"]
+    db_session.users.insert_one(user.to_mongo())
     return user
 
 
 @pytest.fixture()
-def second_customer_user(db_session: Session) -> User:
+def second_customer_user(db_session: Database) -> User:
     roles = ensure_default_roles(db_session)
     user = User(
         role_id=roles["customer"].id,
+        role_name="customer",
         email="other@example.com",
         full_name="Priya Nair",
         password_hash=hash_password("StrongPass!12345"),
         is_active=True,
         is_email_verified=True,
     )
-    db_session.add(user)
-    db_session.commit()
-    db_session.refresh(user)
-    user.role = roles["customer"]
+    db_session.users.insert_one(user.to_mongo())
     return user
 
 
 @pytest.fixture()
-def support_user(db_session: Session) -> User:
+def support_user(db_session: Database) -> User:
     roles = ensure_default_roles(db_session)
     user = User(
         role_id=roles["support"].id,
+        role_name="support",
         email="support@example.com",
         full_name="Ops Support",
         password_hash=hash_password("SupportPass!12345"),
         is_active=True,
         is_email_verified=True,
     )
-    db_session.add(user)
-    db_session.commit()
-    db_session.refresh(user)
-    user.role = roles["support"]
+    db_session.users.insert_one(user.to_mongo())
     return user
 
 
 @pytest.fixture()
-def admin_user(db_session: Session) -> User:
+def admin_user(db_session: Database) -> User:
     roles = ensure_default_roles(db_session)
     user = User(
         role_id=roles["admin"].id,
+        role_name="admin",
         email="admin@example.com",
         full_name="Platform Admin",
         password_hash=hash_password("AdminPass!123456"),
         is_active=True,
         is_email_verified=True,
     )
-    db_session.add(user)
-    db_session.commit()
-    db_session.refresh(user)
-    user.role = roles["admin"]
+    db_session.users.insert_one(user.to_mongo())
     return user
 
 
 def auth_header_for(user: User) -> dict[str, str]:
-    token, _ = create_access_token(user.id, user.role.name, user.email)
+    token, _ = create_access_token(user.id, user.role_name or "customer", user.email)
     return {"Authorization": f"Bearer {token}"}
 
 

@@ -1,6 +1,6 @@
 import logging
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
 from ..core.config import settings
 from ..core.security import hash_password
 from ..models import Role, User
@@ -33,11 +33,10 @@ DEFAULT_ROLES: list[dict] = [
 ]
 
 
-def ensure_default_roles(db: Session) -> dict[str, Role]:
-    """Ensure built-in RBAC roles exist idempotently."""
+def ensure_default_roles(db: Database) -> dict[str, Role]:
+    """Ensure built-in RBAC roles exist in MongoDB idempotently."""
     role_map: dict[str, Role] = {}
-    existing = {r.name: r for r in db.scalars(select(Role)).all()}
-    created = False
+    existing = {doc["name"]: Role.from_mongo(doc) for doc in db.roles.find()}
     for role_def in DEFAULT_ROLES:
         role = existing.get(role_def["name"])
         if role is None:
@@ -46,27 +45,26 @@ def ensure_default_roles(db: Session) -> dict[str, Role]:
                 description=role_def["description"],
                 permissions=role_def["permissions"],
             )
-            db.add(role)
-            created = True
+            try:
+                db.roles.insert_one(role.to_mongo())
+            except DuplicateKeyError:
+                doc = db.roles.find_one({"name": role_def["name"]})
+                if doc:
+                    role = Role.from_mongo(doc)
         role_map[role_def["name"]] = role
-    if created:
-        db.commit()
-        for role in role_map.values():
-            db.refresh(role)
     return role_map
 
 
-def ensure_bootstrap_admin(db: Session) -> None:
+def ensure_bootstrap_admin(db: Database) -> None:
     """Optionally create the first admin user from environment variables when no admin exists."""
     if not settings.bootstrap_admin_email or not settings.bootstrap_admin_password:
         return
     roles = ensure_default_roles(db)
     admin_role = roles["admin"]
-    existing_admin = db.scalar(select(User).where(User.role_id == admin_role.id).limit(1))
-    if existing_admin is not None:
+    if db.users.find_one({"role_id": str(admin_role.id)}) is not None:
         return
     email = settings.bootstrap_admin_email.lower().strip()
-    if db.scalar(select(User).where(User.email == email)):
+    if db.users.find_one({"email": email}) is not None:
         return
     admin = User(
         email=email,
@@ -76,6 +74,5 @@ def ensure_bootstrap_admin(db: Session) -> None:
         is_active=True,
         is_email_verified=True,
     )
-    db.add(admin)
-    db.commit()
+    db.users.insert_one(admin.to_mongo())
     logger.info("Bootstrapped initial platform admin user from environment configuration.")
