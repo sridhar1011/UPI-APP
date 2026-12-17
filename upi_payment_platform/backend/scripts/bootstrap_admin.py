@@ -1,0 +1,53 @@
+"""CLI utility to create or promote a platform administrator securely."""
+import argparse
+import getpass
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from sqlalchemy import select
+from app.core.database import SessionLocal
+from app.core.security import hash_password, validate_password_complexity
+from app.models import User
+from app.services.seed import ensure_default_roles
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Create or promote an admin account.")
+    parser.add_argument("--email", required=True, help="Admin email address")
+    parser.add_argument("--name", default="Platform Admin", help="Full name")
+    parser.add_argument("--password", default=None, help="Admin password (prompted if omitted)")
+    args = parser.parse_args()
+
+    password = args.password or getpass.getpass("Enter admin password (min 12 chars, mixed complexity): ")
+    validate_password_complexity(password)
+
+    with SessionLocal() as db:
+        roles = ensure_default_roles(db)
+        email = args.email.lower().strip()
+        existing = db.scalar(select(User).where(User.email == email))
+        if existing:
+            existing.role_id = roles["admin"].id
+            existing.is_active = True
+            existing.is_email_verified = True
+            existing.password_hash = hash_password(password)
+            db.commit()
+            print(f"Promoted existing user {email} to admin.")
+            return
+
+        admin = User(
+            email=email,
+            full_name=args.name,
+            password_hash=hash_password(password),
+            role_id=roles["admin"].id,
+            is_active=True,
+            is_email_verified=True,
+        )
+        db.add(admin)
+        db.commit()
+        print(f"Created admin user {email}.")
+
+
+if __name__ == "__main__":
+    main()
