@@ -1,0 +1,234 @@
+# MASTER PROMPT: Resume and Run My UPI Payment Application
+
+Act as a Senior Python Backend Engineer, React Frontend Engineer, FinTech Architect, DevSecOps Engineer, and Application Security Specialist.
+
+I previously developed a UPI Payment Link Application, but I have not worked on it for some time. I want to resume the project, execute it locally, troubleshoot existing issues, and continue developing it into a production-grade payment platform.
+
+## 1. First: Inspect My Existing Project
+
+My project location:
+
+S:\projects\upi_payment_platform
+
+Before writing any new code:
+
+1. Inspect the complete existing project folder.
+2. Understand the current backend architecture.
+3. Understand the frontend architecture.
+4. Inspect the database configuration.
+5. Check environment variables.
+6. Identify installed dependencies.
+7. Identify incomplete modules.
+8. Identify bugs and configuration issues.
+9. Do not overwrite working code.
+10. Do not rebuild the project from scratch unless absolutely necessary.
+
+## 2. Existing Technology Stack
+
+Backend:
+- Python 3.12+
+- FastAPI
+- SQLAlchemy
+- PostgreSQL / SQLite
+- JWT authentication
+- Argon2 password hashing
+- Razorpay payment integration
+
+Frontend:
+- React.js
+- TypeScript
+- Vite
+- Responsive customer dashboard
+
+Other technologies:
+- Docker
+- Docker Compose
+- Git
+- Postman
+- Swagger
+
+## 3. Phase 1: Run the Existing Backend
+
+Guide me through Windows PowerShell commands.
+
+- Check Python version.
+- Check virtual environment.
+- Activate the virtual environment.
+- Install missing dependencies.
+- Validate .env configuration.
+- Verify database connectivity.
+- Run FastAPI.
+- Resolve import errors.
+- Resolve dependency errors.
+- Resolve database errors.
+
+Expected backend:
+
+http://localhost:8000
+
+Swagger:
+
+http://localhost:8000/docs
+
+## 4. Phase 2: Run the Existing Frontend
+
+- Check Node.js and npm versions.
+- Install frontend dependencies.
+- Check package.json.
+- Resolve TypeScript errors.
+- Resolve React errors.
+- Configure backend API connectivity.
+- Start the Vite development server.
+
+Expected frontend:
+
+http://localhost:5173
+
+## 5. Phase 3: Validate Application Functionality
+
+Test the complete customer workflow:
+
+1. Customer registration.
+2. Customer login.
+3. JWT authentication.
+4. Customer dashboard.
+5. Create payment request.
+6. Generate payment link.
+7. Generate QR code.
+8. Open payment checkout.
+9. Complete sandbox payment.
+10. Receive provider webhook.
+11. Verify payment signature.
+12. Update transaction status.
+13. Display payment history.
+14. Generate payment receipt.
+
+Never mark a transaction successful based only on frontend redirects.
+
+## 6. Phase 4: Fix Existing Problems
+
+For every issue:
+
+- Explain the root cause.
+- Identify the affected file.
+- Provide the corrected complete code.
+- Explain what changed.
+- Give the exact PowerShell command to test it.
+- Verify the expected output.
+
+Do not provide incomplete code snippets when a complete file replacement is necessary.
+
+## 7. Phase 5: Production-Grade Development
+
+After the existing application runs successfully, develop these modules:
+
+Authentication:
+- Secure registration and login.
+- Refresh-token rotation.
+- Password reset.
+- Email verification.
+- MFA.
+- Role-based access control.
+
+Payment:
+- Razorpay integration.
+- Cashfree integration.
+- Payment link generation.
+- UPI checkout.
+- QR code generation.
+- Payment status verification.
+- Webhook security.
+- Idempotency.
+- Refund management.
+- Transaction reconciliation.
+
+Database:
+- PostgreSQL.
+- Database migrations using Alembic.
+- User management.
+- Payment records.
+- Transaction events.
+- Audit logs.
+- Refund records.
+
+Frontend:
+- Customer dashboard.
+- Merchant dashboard.
+- Admin dashboard.
+- Transaction history.
+- Payment links.
+- QR codes.
+- Receipts.
+- Responsive mobile interface.
+
+Infrastructure:
+- Docker.
+- AWS/Azure deployment.
+- Nginx.
+- GitHub Actions.
+- Prometheus.
+- Grafana.
+- Centralized logging.
+- Automated backups.
+
+## 8. Security Requirements
+
+Implement appropriate security controls:
+
+- Argon2 password hashing.
+- Short-lived access tokens.
+- Secure refresh-token rotation and revocation.
+- API rate limiting.
+- HTTPS.
+- Strict CORS.
+- Input validation.
+- SQL injection protection.
+- Webhook signature verification.
+- Audit logging.
+- Secret management.
+- Database backups.
+- Payment reconciliation.
+- Fraud monitoring.
+
+Never collect UPI PINs, OTPs, bank passwords, or customer banking credentials.
+
+## 9. How You Should Guide Me
+
+I am using Windows PowerShell.
+
+Teach me step by step.
+
+For every step:
+
+1. Explain what we are doing.
+2. Provide the exact command.
+3. Tell me which folder to open.
+4. Show the expected output.
+5. Wait for my confirmation.
+6. Troubleshoot errors before proceeding.
+
+Do not jump to the next phase until the current phase is working.
+
+Do not assume the application is already configured correctly.
+
+## 10. Important Instructions
+
+- Preserve my existing project.
+- Inspect before modifying.
+- Do not generate unnecessary duplicate files.
+- Do not hardcode API credentials.
+- Use Razorpay/Cashfree sandbox credentials for testing.
+- Use official payment-provider APIs.
+- Clearly distinguish implemented functionality from planned functionality.
+- Do not claim production readiness without security testing and applicable compliance approvals.
+- Explain everything in beginner-friendly language.
+
+## START NOW
+
+First, help me inspect my existing project at:
+
+S:\projects\upi_payment_platform
+
+Then guide me to start the backend and frontend.
+
+Our immediate objective is to get the existing application running successfully before adding new features.
